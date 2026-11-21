@@ -126,11 +126,25 @@ final class CaptureEventStreamHandler: NSObject, FlutterStreamHandler {
 final class CaptureSessionController {
   typealias SessionProvider = @MainActor () async throws -> DeviceSession
   typealias Release = @MainActor () async -> Void
+  typealias PreviewStart = @MainActor (Int) -> Int64?
+  typealias PreviewStop = @MainActor (Int64) -> Void
+  /// Called on the SDK's publisher callback, never the main actor.
+  typealias PreviewFrame = (VideoFrame) -> Void
 
   private let sessionProvider: SessionProvider
   private let releasePreview: Release
   private let endSession: Release
   private let events: CaptureEventStreamHandler
+  private let startPreview: PreviewStart
+  private let stopPreview: PreviewStop
+  private let previewFrame: PreviewFrame
+
+  // The glasses' view (395, Zach's Q4 of 11-21): the session's own camera,
+  // at `previewFps`, on a texture of the plugin's. 0 is no view.
+  private var previewFps = 0
+  private var previewTexture: Int64?
+  /// The frame rates a view may ask for (the kit's own).
+  nonisolated static let previewFrameRates: [Int] = [2, 7, 15, 24, 30]
 
   private var session: DeviceSession?
   private var camera: Camera?
@@ -170,6 +184,14 @@ final class CaptureSessionController {
 
   /// The small stream that only wakes the sensor for stills.
   private let photoConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .low, frameRate: 2)
+
+  /// The photo camera's stream: `photoConfig`, or the same small stream at
+  /// the view's rate while the glasses' view is shown.
+  private var stillConfig: StreamConfiguration {
+    previewFps > 0
+      ? StreamConfiguration(videoCodec: .hvc1, resolution: .low, frameRate: UInt(previewFps))
+      : photoConfig
+  }
   /// How long a video's stream may take to send its first frames.
   private let videoTimeoutSeconds: Double = 15
 
@@ -188,24 +210,38 @@ final class CaptureSessionController {
     sessionProvider: @escaping SessionProvider,
     releasePreview: @escaping Release,
     endSession: @escaping Release,
-    events: CaptureEventStreamHandler
+    events: CaptureEventStreamHandler,
+    startPreview: @escaping PreviewStart,
+    stopPreview: @escaping PreviewStop,
+    previewFrame: @escaping PreviewFrame
   ) {
     self.sessionProvider = sessionProvider
     self.releasePreview = releasePreview
     self.endSession = endSession
     self.events = events
+    self.startPreview = startPreview
+    self.stopPreview = stopPreview
+    self.previewFrame = previewFrame
   }
 
   // MARK: - Start and stop
 
   /// Starts the session, or refreshes what it carries when it is already up.
   /// Answers once a still can be taken.
-  func start(display: Bool, inputs: Bool) async throws -> [String: Any] {
+  func start(display: Bool, inputs: Bool, previewFps: Int = 0) async throws -> [String: Any] {
+    let fps = previewFps > 0
+      ? (Self.previewFrameRates.first { $0 >= previewFps } ?? Self.previewFrameRates.last!)
+      : 0
     // A video holds the camera: a start refreshes the rest and leaves it be.
-    if camera != nil && photoStarted || videoCamera != nil {
+    // The view's rate is the photo camera's, so a new rate restarts it, but
+    // never under a video: the view follows the video's frames, and the rate
+    // waits for the photo camera's return.
+    let running = camera != nil && photoStarted || videoCamera != nil
+    if running && (fps == self.previewFps || videoCamera != nil) {
       wantsDisplay = display
       wantsInputs = inputs
       attachExtrasIfNeeded()
+      if fps != self.previewFps { setPreview(fps) }
       return status()
     }
     await stop(endingSession: false)
@@ -213,6 +249,7 @@ final class CaptureSessionController {
     let gen = generation
     wantsDisplay = display
     wantsInputs = inputs
+    self.previewFps = fps
 
     // The plugin's own preview stream holds the camera; it gives it up first.
     await releasePreview()
@@ -229,7 +266,7 @@ final class CaptureSessionController {
 
     let attached: Camera?
     do {
-      attached = try session.addCamera(config: photoConfig)
+      attached = try session.addCamera(config: stillConfig)
     } catch {
       throw CaptureFailure(code: "CAMERA_FAILED", detail: String(describing: error))
     }
@@ -237,6 +274,8 @@ final class CaptureSessionController {
       throw CaptureFailure(code: "CAMERA_FAILED", detail: "the camera would not attach")
     }
     self.camera = camera
+    // After `releasePreview`, which unregistered the preview stream's texture.
+    if fps > 0 { previewTexture = startPreview(fps) }
     observeCamera(camera, gen: gen)
     emit(["type": "state", "state": "starting"])
     camera.stream.start()
@@ -293,6 +332,11 @@ final class CaptureSessionController {
     inputsTokens = []
     videoTokens = []
     for token in tokens { await token.cancel() }
+    // No frame can reach the view now: its texture goes.
+    if let texId = previewTexture {
+      previewTexture = nil
+      stopPreview(texId)
+    }
 
     display?.stop()
     if inputs != nil, let session {
@@ -306,6 +350,17 @@ final class CaptureSessionController {
     if let recorder { _ = await finishVideo(recorder) }
     if endingSession { await endSession() }
     if wasRunning { emit(["type": "state", "state": "stopped"]) }
+  }
+
+  /// A new view rate while the camera is held (a video, or a start that
+  /// keeps the session): off at once; on, or a new rate, once the photo
+  /// camera next comes up, since its stream carries the rate.
+  private func setPreview(_ fps: Int) {
+    previewFps = fps
+    if fps == 0, let texId = previewTexture {
+      previewTexture = nil
+      stopPreview(texId)
+    }
   }
 
   private func waitUntilReady() async -> Bool {
@@ -328,12 +383,20 @@ final class CaptureSessionController {
       "inputs": inputs != nil,
       "video": recorder != nil,
       "supportsDisplay": session?.device?.supportsDisplay() ?? false,
+      "preview": previewTexture.map { NSNumber(value: $0) } ?? NSNull(),
+      "previewFps": previewFps,
     ]
   }
 
   // MARK: - The camera
 
   private func observeCamera(_ camera: Camera, gen: Int) {
+    if previewTexture != nil {
+      // Handed on before the callback returns: the frame is the SDK's.
+      let feed = previewFrame
+      cameraTokens.append(
+        camera.stream.videoFramePublisher.listen { frame in feed(frame) })
+    }
     cameraTokens.append(
       camera.statePublisher.listen { [weak self] state in
         Task { @MainActor in self?.cameraChanged(state, gen: gen) }
@@ -403,7 +466,10 @@ final class CaptureSessionController {
       // Published more than once; everything below is idempotent.
       photoStarted = true
       photoRestoring = false
-      if !streamPutDown {
+      // BirdSpotter puts the waking stream down here. With the glasses' view
+      // on it stays up and is the view (Meta's CameraAccess sample takes
+      // stills during a stream); photo_trace's `st=` says which ran.
+      if !streamPutDown, previewTexture == nil {
         streamPutDown = true
         camera.stream.stop()
       }
@@ -644,7 +710,7 @@ final class CaptureSessionController {
     guard gen == generation, let session, camera == nil, videoCamera == nil else { return }
     let attached: Camera?
     do {
-      attached = try session.addCamera(config: photoConfig)
+      attached = try session.addCamera(config: stillConfig)
     } catch {
       emit(["type": "error", "where": "camera", "code": "CAMERA_FAILED", "detail": String(describing: error)])
       return
@@ -658,15 +724,20 @@ final class CaptureSessionController {
     }
     photoRestoring = true
     self.camera = camera
+    // A view asked for during the video starts with the photo camera.
+    if previewFps > 0 && previewTexture == nil { previewTexture = startPreview(previewFps) }
     observeCamera(camera, gen: gen)
     emit(["type": "state", "state": "starting"])
     camera.stream.start()
   }
 
   private func observeVideo(_ camera: Camera, recorder: GlassesVideoRecorder, gen: Int) {
+    // The view, when on, follows the video's frames (the file first).
+    let feed: PreviewFrame? = previewTexture != nil ? previewFrame : nil
     videoTokens.append(
       camera.stream.videoFramePublisher.listen { frame in
         recorder.append(video: frame)
+        feed?(frame)
       })
     videoTokens.append(
       camera.stream.audioFramePublisher.listen { frame in
@@ -975,9 +1046,11 @@ extension MetaWearablesDatPlugin {
     let args = call.arguments as? [String: Any]
     let display = (args?["display"] as? Bool) ?? true
     let inputs = (args?["inputs"] as? Bool) ?? true
+    let previewFps = (args?["previewFps"] as? Int) ?? 0
     Task { @MainActor in
       do {
-        let status = try await self.captureController().start(display: display, inputs: inputs)
+        let status = try await self.captureController().start(
+          display: display, inputs: inputs, previewFps: previewFps)
         result(status)
       } catch let failure as CaptureFailure {
         result(FlutterError(code: failure.code, message: failure.detail, details: nil))

@@ -234,6 +234,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
   /// `SESSION_FAILED`, or `SPEECH_FAILED`.
   func startSpeech() async throws {
     if speech != nil, speechHasStarted { return }
+    // Attached but put down by the glasses (a final result, their own
+    // timeout, an error): removed before a fresh one is added, never added
+    // on top of it.
+    if speech != nil { await stopSpeech() }
     let session: DeviceSession
     do {
       session = try await sessionProvider()
@@ -302,16 +306,48 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
 
   /// Puts the recogniser down. The device session stays: it is the plugin's,
   /// and a capture session may be on it.
+  ///
+  /// A running recogniser is stopped and held until the glasses say it
+  /// stopped (up to `stopWaitSeconds`), then removed. `stop()` only posts the
+  /// request; the SDK sends it on a later Task and holds the capability
+  /// weakly (the same cascade `awaitStreamStopped` waits out for the camera).
+  /// Released in the same turn, as before 395, the stop never reached the
+  /// glasses: on 2.1.134 they went on listening for 50 to 60 s, and every
+  /// start in that time was refused as `alreadyListening` (SPEECH_BUSY).
   func stopSpeech() async {
     let (speech, session, tokens) = (self.speech, speechSession, speechTokens)
+    let wasStarted = speechHasStarted
     self.speech = nil
     speechSession = nil
     speechTokens = []
     speechHasStarted = false
+    var watch: (any AnyListenerToken)?
+    if let speech, wasStarted {
+      let seconds = stopWaitSeconds
+      let confirmed: Bool = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let once = VoiceOnce(continuation)
+        watch = speech.statePublisher.listen { state in
+          Task { @MainActor in
+            if state == .stopped { once.resolve(true) }
+          }
+        }
+        speech.stop()
+        Task { @MainActor in
+          try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+          once.resolve(false)
+        }
+      }
+      emit(["type": "speech_state", "state": confirmed ? "stop_confirmed" : "stop_unconfirmed"])
+    } else {
+      speech?.stop()
+    }
+    if let watch { await watch.cancel() }
     for token in tokens { await token.cancel() }
-    speech?.stop()
     if speech != nil, let session { try? session.removeSpeech() }
   }
+
+  /// How long a stop waits for the glasses to confirm it.
+  private let stopWaitSeconds: Double = 2
 
   nonisolated static func code(for error: SpeechError) -> String {
     switch error {

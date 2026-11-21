@@ -428,10 +428,15 @@ class MethodChannelMetaWearablesDat extends MetaWearablesDatPlatform {
   Future<Map<String, Object?>> captureStart({
     required bool display,
     required bool inputs,
+    int previewFps = 0,
   }) async {
     final status = await methodChannel.invokeMapMethod<String, Object?>(
       'captureStart',
-      {'display': display, 'inputs': inputs},
+      {
+        'display': display,
+        'inputs': inputs,
+        if (previewFps > 0) 'previewFps': previewFps,
+      },
     );
     return status ?? const {};
   }

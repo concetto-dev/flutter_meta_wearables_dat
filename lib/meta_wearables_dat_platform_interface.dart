@@ -187,6 +187,7 @@ abstract class MetaWearablesDatPlatform extends PlatformInterface {
   Future<Map<String, Object?>> captureStart({
     required bool display,
     required bool inputs,
+    int previewFps = 0,
   }) {
     throw UnimplementedError('captureStart() has not been implemented.');
   }

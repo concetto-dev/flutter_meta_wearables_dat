@@ -286,10 +286,68 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
       sessionProvider: { [unowned self] in try await self.ensureDeviceSessionStarted() },
       releasePreview: { [unowned self] in await self.teardownStreamOnly() },
       endSession: { [unowned self] in await self.teardownDeviceSession() },
-      events: captureEvents
+      events: captureEvents,
+      startPreview: { [unowned self] fps in self.startCapturePreview(fps: fps) },
+      stopPreview: { [unowned self] texId in self.stopCapturePreview(texId) },
+      previewFrame: { [unowned self] frame in self.captureFrame(frame) }
     )
     captureControllerStorage = controller
     return controller
+  }
+
+  // MARK: - CONCETTO FORK (395): the glasses' view during a capture session
+  //
+  // Zach's Q4 of 11-21: the observation camera shows what the glasses see
+  // while they are on. The capture session's own camera feeds the preview
+  // stream's pipeline (decode, throttle, the background rule, the texture),
+  // so the one decoder that survives the glasses' mid-stream codec changes
+  // serves both. The capture controller registers it only after
+  // `releasePreview`, which tears the preview stream's texture down.
+
+  /// Registers a texture for the capture session's camera at `fps`. Nil when
+  /// Flutter gave no texture registry.
+  @MainActor
+  func startCapturePreview(fps: Int) -> Int64? {
+    guard let registry = textureRegistry else { return nil }
+    let texture = PixelBufferTexture()
+    let texId = registry.register(texture)
+    pixelBufferTexture = texture
+    textureId = texId
+    currentTargetFPS = fps
+    currentVideoCodec = .hvc1
+    liveness.reset(targetFPS: Double(fps))
+    videoFrameHandler.resetSessionState()
+    NSLog("[MWDAT] Registered capture preview texture \(texId)")
+    return texId
+  }
+
+  /// One frame of the capture session's camera, on the SDK's publisher
+  /// callback, handed back before it returns (as the preview stream does).
+  func captureFrame(_ videoFrame: VideoFrame) {
+    liveness.noteArrival()
+    frameQueue.sync {
+      self.processAndSendFrame(videoFrame)
+    }
+  }
+
+  /// Unregisters the capture preview's texture; the shared pipeline is reset
+  /// only when no stream has taken the texture over since.
+  @MainActor
+  func stopCapturePreview(_ texId: Int64) {
+    textureRegistry?.unregisterTexture(texId)
+    NSLog("[MWDAT] Unregistered capture preview texture \(texId)")
+    guard textureId == texId else { return }
+    textureId = nil
+    pixelBufferTexture = nil
+    if let session = decompressionSession {
+      VTDecompressionSessionInvalidate(session)
+      decompressionSession = nil
+      sessionParameterSets = []
+    }
+    lastFormatDescription = nil
+    framePool.invalidate()
+    liveness.reset(targetFPS: 0)
+    videoStreamSizeHandler.reset()
   }
 
   /// CONCETTO FORK (voice on camera glasses): built on first use. Its speech

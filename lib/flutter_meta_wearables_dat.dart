@@ -766,17 +766,26 @@ class MetaWearablesDat {
   /// [captureShow] for the whole session. With [inputs], the capture button,
   /// the temple and the action button arrive on [captureEvents].
   ///
-  /// Answers `{ready, display, inputs, supportsDisplay}` once a still can be
-  /// taken. Takes the camera from any preview stream. Throws a
-  /// `PlatformException` (`SESSION_FAILED`, `CAMERA_FAILED`, `START_TIMEOUT`,
-  /// `STOPPED`) when it cannot.
+  /// Answers `{ready, display, inputs, supportsDisplay, preview, previewFps}`
+  /// once a still can be taken. Takes the camera from any preview stream.
+  /// Throws a `PlatformException` (`SESSION_FAILED`, `CAMERA_FAILED`,
+  /// `START_TIMEOUT`, `STOPPED`) when it cannot.
+  ///
+  /// With [previewFps] above 0 (rounded up to one of 2, 7, 15, 24, 30), the
+  /// session's own camera is shown on a texture whose id is `preview`, for a
+  /// `Texture` widget: the photo camera's small stream at that rate, and the
+  /// video's frames while one records. Frames stop while the app is in the
+  /// background. A start with a new rate on a running session restarts its
+  /// camera; 0 takes the view down.
   static Future<Map<String, Object?>> captureStart({
     bool display = true,
     bool inputs = true,
+    int previewFps = 0,
   }) {
     return MetaWearablesDatPlatform.instance.captureStart(
       display: display,
       inputs: inputs,
+      previewFps: previewFps,
     );
   }
 

@@ -43,6 +43,17 @@ void main() {
     expect(status['supportsDisplay'], true);
   });
 
+  test('captureStart asks for the glasses view only with a rate', () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <Object?, Object?>{'ready': true, 'preview': 7, 'previewFps': 7};
+    });
+    final status = await MetaWearablesDat.captureStart(previewFps: 7);
+    expect(calls.single.arguments,
+        {'display': true, 'inputs': true, 'previewFps': 7});
+    expect(status['preview'], 7);
+  });
+
   test('captureStill answers the bytes and defaults to 720p at high quality',
       () async {
     messenger.setMockMethodCallHandler(channel, (call) async {
