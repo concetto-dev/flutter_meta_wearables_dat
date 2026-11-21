@@ -288,6 +288,10 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
           let code = Self.code(for: error)
           let detail = error.description
           Task { @MainActor in
+            // An error after `.started` (alreadyListening arrives this way)
+            // leaves the recogniser down: the next start attaches a fresh
+            // one instead of returning early as if it still ran.
+            self?.speechHasStarted = false
             self?.emit(["type": "error", "where": "speech", "code": code, "detail": detail])
             once.resolve(false)
           }
