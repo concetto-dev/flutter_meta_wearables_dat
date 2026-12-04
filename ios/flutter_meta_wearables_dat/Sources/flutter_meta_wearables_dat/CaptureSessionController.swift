@@ -4,6 +4,8 @@ import MWDATCamera
 import MWDATCore
 import MWDATDisplay
 import MWDATInputs
+import QuartzCore
+import UIKit
 
 // CONCETTO FORK (capture session).
 //
@@ -36,13 +38,21 @@ import MWDATInputs
 //   then the photo camera comes back the way a start brings it up. The
 //   display and the inputs come back by themselves if the change puts them
 //   down.
+// - A video is live on its first frame, not on `.streaming` (2026-12-03: two
+//   of Zach's walks reached `.streaming`, sent no frame and were answered as
+//   started). The start answers then, after a `video` event `first_frame`;
+//   a stream that comes up and sends nothing for `firstFrameTimeoutSeconds`
+//   fails the start with NO_FRAMES.
+// - On Meta Ray-Ban Display a video's newest frame sits beside the card,
+//   every `previewEverySeconds` (GlassesDisplayPreview.swift), summed up in
+//   one `preview` event when the video ends.
 //
 // Dart reaches it through these methods: `captureStart`, `captureStill`,
 // `captureShow`, `captureStop`, `captureVideoStart`, `captureVideoStop` and
 // `captureClick`. Events arrive on one channel,
 // `flutter_meta_wearables_dat/capture_events`. Every event is a map with a
 // `type`: `state`, `stream`, `photo_state`, `progress`, `tap`, `input`,
-// `display`, `inputs`, `video` or `error`.
+// `display`, `inputs`, `video`, `preview` or `error`.
 
 /// A failure Dart sees as a `PlatformException` with this code.
 struct CaptureFailure: Error {
@@ -62,6 +72,21 @@ private final class OneShot<T> {
   func resolve(_ value: T) {
     continuation?.resume(returning: value)
     continuation = nil
+  }
+}
+
+/// Opens once: true for the first caller only, from whatever thread the kit
+/// calls back on.
+private final class FirstFrameLatch: @unchecked Sendable {
+  private let lock = NSLock()
+  private var opened = false
+
+  func open() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if opened { return false }
+    opened = true
+    return true
   }
 }
 
@@ -178,9 +203,45 @@ final class CaptureSessionController {
   private var recorder: GlassesVideoRecorder?
   private var videoTokens: [any AnyListenerToken] = []
   private var videoWaiters: [OneShot<Bool>] = []
+  /// True from the video's first frame (`videoFirstFrame`).
   private var videoLive = false
   private var videoLostSent = false
   private var videoConfig: [String: Any] = [:]
+  /// Bumped by every video start, so a callback or a deadline from an
+  /// earlier video drops itself (`generation` is the session's).
+  private var videoRun = 0
+  /// When this video was asked for, and when its stream first reported
+  /// `.streaming` (CACurrentMediaTime).
+  private var videoAskedAt: CFTimeInterval = 0
+  private var videoStreamingAt: CFTimeInterval?
+  /// Why the start's wait ended without a frame, when a deadline says so.
+  private var videoStartFailure: CaptureFailure?
+
+  // The video's view on Meta Ray-Ban Display (GlassesDisplayPreview.swift).
+  private var displayPreview: GlassesDisplayPreview?
+  private var previewTask: Task<Void, Never>?
+  /// The newest preview, drawn beside every card while the video records.
+  private var previewImage: Data?
+  private var previewTally = PreviewTally()
+  /// Cards crossing to the display now; a preview waits its turn.
+  private var cardSends = 0
+
+  /// What the video's preview did, sent as one `preview` event at its end.
+  private struct PreviewTally {
+    var ran = false
+    var sent = 0
+    var bytes = 0
+    var maxBytes = 0
+    var maxSendMs = 0
+    var failed = 0
+    /// No new frame since the last preview.
+    var stale = 0
+    /// Another card was crossing.
+    var busy = 0
+    /// The display not up, or no card drawn yet.
+    var down = 0
+    var lastError: String?
+  }
 
   /// The small stream that only wakes the sensor for stills.
   private let photoConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .low, frameRate: 2)
@@ -192,8 +253,12 @@ final class CaptureSessionController {
       ? StreamConfiguration(videoCodec: .hvc1, resolution: .low, frameRate: UInt(previewFps))
       : photoConfig
   }
-  /// How long a video's stream may take to send its first frames.
+  /// How long a video's stream may take to reach `.streaming`.
   private let videoTimeoutSeconds: Double = 15
+  /// How long a streaming video may go without its first frame.
+  private let firstFrameTimeoutSeconds: Double = 8
+  /// How often the Display shows the video's newest frame.
+  private let previewEverySeconds: Double = 2
 
   /// How long a start may take: the session, the camera, the stream's first
   /// frames and the photo capability. BirdSpotter's own start is a few
@@ -309,6 +374,8 @@ final class CaptureSessionController {
     for waiter in videoWaiting { waiter.resolve(false) }
     videoLive = false
     videoLostSent = false
+    videoStreamingAt = nil
+    videoStartFailure = nil
     photoRestoring = false
     inputsDrain?.cancel()
     inputsDrain = nil
@@ -332,6 +399,8 @@ final class CaptureSessionController {
     inputsTokens = []
     videoTokens = []
     for token in tokens { await token.cancel() }
+    // No frame reaches the Display's preview now either.
+    await endPreview()
     // No frame can reach the view now: its texture goes.
     if let texId = previewTexture {
       previewTexture = nil
@@ -556,7 +625,9 @@ final class CaptureSessionController {
   /// The frame rates the kit streams at.
   nonisolated static let videoFrameRates: [UInt] = [2, 7, 15, 24, 30]
 
-  /// Starts a video into `path`. Answers once the glasses' frames arrive.
+  /// Starts a video into `path`. Answers once the glasses' first frame
+  /// arrives (`videoFirstFrame`): VIDEO_TIMEOUT when the stream never
+  /// reaches `.streaming`, NO_FRAMES when it does and sends nothing.
   func startVideo(path: String, resolution: StreamingResolution, frameRate: UInt, audio: Bool)
     async throws -> [String: Any]
   {
@@ -570,6 +641,11 @@ final class CaptureSessionController {
       throw CaptureFailure(code: "PHOTO_BUSY", detail: "a photo is crossing")
     }
     let gen = generation
+    videoRun += 1
+    let run = videoRun
+    videoAskedAt = CACurrentMediaTime()
+    videoStreamingAt = nil
+    videoStartFailure = nil
     await putPhotoCameraDown()
     guard gen == generation else {
       throw CaptureFailure(code: "STOPPED", detail: "stopped while starting the video")
@@ -602,22 +678,34 @@ final class CaptureSessionController {
       "audio": audio,
       "asked": "\(size.width)x\(size.height)",
     ]
-    observeVideo(camera, recorder: recorder, gen: gen)
+    // The view on Meta Ray-Ban Display; glasses without a display skip it.
+    let hasDisplay = session.device?.supportsDisplay() ?? (display != nil)
+    let preview: GlassesDisplayPreview? =
+      wantsDisplay && hasDisplay ? GlassesDisplayPreview() : nil
+    displayPreview = preview
+    previewTally = PreviewTally()
+    observeVideo(camera, recorder: recorder, preview: preview, gen: gen, run: run)
     emit(["type": "video", "state": "starting"])
     camera.stream.start()
 
-    let live = await waitForVideo()
+    let live = await waitForVideo(run: run)
     guard gen == generation else {
       throw CaptureFailure(code: "STOPPED", detail: "stopped while starting the video")
     }
     guard live else {
+      let failure =
+        videoStartFailure
+        ?? CaptureFailure(
+          code: "VIDEO_TIMEOUT",
+          detail: "the stream did not come up in \(Int(videoTimeoutSeconds)) s")
+      videoStartFailure = nil
       self.recorder = nil
       await putVideoCameraDown()
       recorder.discard()
       restorePhotoCamera(gen: gen)
-      throw CaptureFailure(
-        code: "VIDEO_TIMEOUT", detail: "no frame came in \(Int(videoTimeoutSeconds)) s")
+      throw failure
     }
+    if let preview { runPreview(preview, gen: gen, run: run) }
     var answer = videoConfig
     answer["recording"] = true
     return answer
@@ -700,8 +788,10 @@ final class CaptureSessionController {
     let camera = videoCamera
     videoCamera = nil
     videoLive = false
+    videoStreamingAt = nil
     camera?.stream.stop()
     camera?.stop()
+    await endPreview()
   }
 
   /// The photo camera back after a video, brought up the way a start brings
@@ -731,13 +821,22 @@ final class CaptureSessionController {
     camera.stream.start()
   }
 
-  private func observeVideo(_ camera: Camera, recorder: GlassesVideoRecorder, gen: Int) {
-    // The view, when on, follows the video's frames (the file first).
+  private func observeVideo(
+    _ camera: Camera, recorder: GlassesVideoRecorder, preview: GlassesDisplayPreview?, gen: Int,
+    run: Int
+  ) {
+    // The view, when on, follows the video's frames (the file first), and so
+    // does the Display's preview. The first frame makes the video live.
     let feed: PreviewFrame? = previewTexture != nil ? previewFrame : nil
+    let firstFrame = FirstFrameLatch()
     videoTokens.append(
-      camera.stream.videoFramePublisher.listen { frame in
+      camera.stream.videoFramePublisher.listen { [weak self] frame in
         recorder.append(video: frame)
         feed?(frame)
+        preview?.offer(frame)
+        if firstFrame.open() {
+          Task { @MainActor in self?.videoFirstFrame(gen: gen, run: run) }
+        }
       })
     videoTokens.append(
       camera.stream.audioFramePublisher.listen { frame in
@@ -745,7 +844,7 @@ final class CaptureSessionController {
       })
     videoTokens.append(
       camera.stream.statePublisher.listen { [weak self] state in
-        Task { @MainActor in self?.videoStreamChanged(state, gen: gen) }
+        Task { @MainActor in self?.videoStreamChanged(state, gen: gen, run: run) }
       })
     videoTokens.append(
       camera.stream.errorPublisher.listen { [weak self] error in
@@ -764,20 +863,60 @@ final class CaptureSessionController {
       })
   }
 
-  private func videoStreamChanged(_ state: StreamState, gen: Int) {
-    guard gen == generation, videoCamera != nil else { return }
+  private func videoStreamChanged(_ state: StreamState, gen: Int, run: Int) {
+    guard gen == generation, run == videoRun, videoCamera != nil else { return }
     emit(["type": "video", "state": String(describing: state)])
     switch state {
     case .streaming:
-      videoLive = true
-      let waiters = videoWaiters
-      videoWaiters = []
-      for waiter in waiters { waiter.resolve(true) }
+      // Not live yet: that is the first frame's (`videoFirstFrame`). On 12-03
+      // two walks reached here and never sent a frame; from here a video has
+      // `firstFrameTimeoutSeconds` to send one.
+      if videoStreamingAt == nil {
+        videoStreamingAt = CACurrentMediaTime()
+        armFirstFrameDeadline(gen: gen, run: run)
+      }
       attachExtrasIfNeeded()
     case .stopped:
       videoLost()
     default:
       break
+    }
+  }
+
+  /// The video's first frame: it is live, the start answers, and Dart is
+  /// told how long it took (`first_frame`, ms since the start was asked for).
+  private func videoFirstFrame(gen: Int, run: Int) {
+    guard gen == generation, run == videoRun, videoCamera != nil, recorder != nil, !videoLive
+    else { return }
+    videoLive = true
+    let asked = videoAskedAt
+    let ms = Int((CACurrentMediaTime() - asked) * 1000)
+    let streamingMs = videoStreamingAt.map { Int(($0 - asked) * 1000) } ?? -1
+    emit(["type": "video", "state": "first_frame", "ms": ms, "streamingMs": streamingMs])
+    let waiters = videoWaiters
+    videoWaiters = []
+    for waiter in waiters { waiter.resolve(true) }
+  }
+
+  /// A stream that reports `.streaming` and sends no frame for
+  /// `firstFrameTimeoutSeconds` fails the start as NO_FRAMES: said in a
+  /// `video` event `failed`, and in the start's own answer.
+  private func armFirstFrameDeadline(gen: Int, run: Int) {
+    let seconds = firstFrameTimeoutSeconds
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+      guard let self, gen == self.generation, run == self.videoRun, self.videoCamera != nil,
+        !self.videoLive
+      else { return }
+      let failure = CaptureFailure(
+        code: "NO_FRAMES", detail: "streaming for \(Int(seconds)) s and no frame came")
+      self.videoStartFailure = failure
+      self.emit([
+        "type": "video", "state": "failed", "code": failure.code, "detail": failure.detail,
+      ])
+      let waiters = self.videoWaiters
+      self.videoWaiters = []
+      for waiter in waiters { waiter.resolve(false) }
     }
   }
 
@@ -789,17 +928,124 @@ final class CaptureSessionController {
     emit(["type": "video", "state": "lost"])
   }
 
-  private func waitForVideo() async -> Bool {
+  private func waitForVideo(run: Int) async -> Bool {
     if videoLive { return true }
     let seconds = videoTimeoutSeconds
     return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
       let shot = OneShot(continuation)
       videoWaiters.append(shot)
-      Task { @MainActor in
+      Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        // A stream that came up is held to the first frame's deadline
+        // instead (`armFirstFrameDeadline`), which resolves this wait.
+        if let self, run == self.videoRun, self.videoCamera != nil,
+          self.videoStreamingAt != nil
+        {
+          return
+        }
         shot.resolve(false)
       }
     }
+  }
+
+  // MARK: - The video's view on the Display
+
+  /// Every `previewEverySeconds` while the video records: its newest frame
+  /// beside the card. Not during a photo walk: the standalone Photo holds the
+  /// camera there, and Stream and Photo cannot share it.
+  private func runPreview(_ preview: GlassesDisplayPreview, gen: Int, run: Int) {
+    previewTask?.cancel()
+    previewTally.ran = true
+    let seconds = previewEverySeconds
+    previewTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        guard let self, !Task.isCancelled, gen == self.generation, run == self.videoRun,
+          self.displayPreview === preview
+        else { return }
+        await self.sendPreview(preview, gen: gen, run: run)
+      }
+    }
+  }
+
+  /// One preview. Skipped while a card crosses to the display (the phone's
+  /// own, or the last preview): each send replaces the whole display.
+  private func sendPreview(_ preview: GlassesDisplayPreview, gen: Int, run: Int) async {
+    guard cardSends == 0 else {
+      previewTally.busy += 1
+      return
+    }
+    guard let display, display.state == .started, lastCard != nil else {
+      previewTally.down += 1
+      return
+    }
+    let outcome = await preview.shot()
+    guard gen == generation, run == videoRun, displayPreview === preview else { return }
+    switch outcome {
+    case .stale:
+      previewTally.stale += 1
+    case .failed(let why):
+      previewTally.failed += 1
+      previewTally.lastError = why
+    case .shot(let shot):
+      // A card the phone draws from now on carries it too.
+      previewImage = shot.jpeg
+      guard cardSends == 0, self.display === display, display.state == .started,
+        let card = lastCard
+      else {
+        previewTally.busy += 1
+        return
+      }
+      let began = CACurrentMediaTime()
+      var sendError: String?
+      do {
+        try await sendCard(card, to: display)
+      } catch {
+        sendError = String(String(describing: error).prefix(80))
+      }
+      // The video may have ended under the send: its summary is out already.
+      guard displayPreview === preview else { return }
+      if let sendError {
+        previewTally.failed += 1
+        previewTally.lastError = sendError
+      } else {
+        previewTally.sent += 1
+        previewTally.bytes += shot.jpeg.count
+        previewTally.maxBytes = max(previewTally.maxBytes, shot.jpeg.count)
+        previewTally.maxSendMs = max(
+          previewTally.maxSendMs, Int((CACurrentMediaTime() - began) * 1000))
+      }
+    }
+  }
+
+  /// Puts the video's preview down. A preview that ran is summed up in one
+  /// `preview` event: what was sent, how big, how long the slowest send
+  /// took, and what failed.
+  private func endPreview() async {
+    previewTask?.cancel()
+    previewTask = nil
+    previewImage = nil
+    guard let preview = displayPreview else { return }
+    displayPreview = nil
+    let tally = previewTally
+    previewTally = PreviewTally()
+    let decoding = await preview.finish()
+    guard tally.ran else { return }
+    var event: [String: Any] = [
+      "type": "preview",
+      "sent": tally.sent,
+      "bytes": tally.bytes,
+      "maxBytes": tally.maxBytes,
+      "maxSendMs": tally.maxSendMs,
+      "failed": tally.failed,
+      "stale": tally.stale,
+      "busy": tally.busy,
+      "down": tally.down,
+      "decoded": decoding.decoded,
+      "decodeFailed": decoding.failures,
+    ]
+    if let why = tally.lastError ?? decoding.lastFailure { event["error"] = why }
+    emit(event)
   }
 
   // MARK: - The display and the inputs
@@ -893,7 +1139,7 @@ final class CaptureSessionController {
 
   private func sendCard(_ card: CaptureCard, to display: Display) async throws {
     let gen = generation
-    let view = FlexBox(direction: .column, spacing: 12) {
+    let column = FlexBox(direction: .column, spacing: 12) {
       Text(card.title, style: .heading)
       for line in card.lines {
         Text(line, style: .body)
@@ -909,7 +1155,20 @@ final class CaptureSessionController {
         }
       }
     }
-    .padding(24)
+    // While a video records on Meta Ray-Ban Display, its newest frame sits
+    // beside the card (`sendPreview`), on every card sent meanwhile.
+    let view: FlexBox
+    if let jpeg = previewImage, let frame = UIImage(data: jpeg) {
+      view = FlexBox(direction: .row, spacing: 12) {
+        Image(image: frame, sizePreset: .fill, cornerRadius: .small).flexGrow(1)
+        column.flexGrow(1)
+      }
+      .padding(24)
+    } else {
+      view = column.padding(24)
+    }
+    cardSends += 1
+    defer { cardSends -= 1 }
     try await display.send(view)
   }
 

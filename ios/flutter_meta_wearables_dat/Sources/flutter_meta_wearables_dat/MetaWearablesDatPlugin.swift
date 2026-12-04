@@ -1743,7 +1743,8 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
   /// the sample's attached description against the session's — a session
   /// rebuilt from in-band parameter sets would otherwise reject every sample
   /// still carrying the SDK's stale description as bad data.
-  private static func rewrap(
+  /// CONCETTO FORK: not private, for GlassesDisplayPreview's decoder.
+  static func rewrap(
     _ sampleBuffer: CMSampleBuffer,
     with formatDescription: CMFormatDescription
   ) -> CMSampleBuffer? {
@@ -1912,7 +1913,8 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
   /// IRAP picture. Returns an empty array unless all three kinds are present —
   /// encoders repeat the PPS per access unit, and a lone PPS is not enough to
   /// build a format description from.
-  private static func inBandParameterSets(of sampleBuffer: CMSampleBuffer) -> [Data] {
+  /// CONCETTO FORK: not private, for GlassesDisplayPreview's decoder.
+  static func inBandParameterSets(of sampleBuffer: CMSampleBuffer) -> [Data] {
     guard let data = blockBufferData(of: sampleBuffer) else { return [] }
     var sets: [Data] = []
     var sawVps = false
@@ -1982,7 +1984,8 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
 
   /// Builds an hvc1 CMFormatDescription from raw in-band parameter-set
   /// payloads, with the 4-byte NAL length prefix the stream's samples use.
-  private static func makeFormatDescription(parameterSets: [Data]) -> CMFormatDescription? {
+  /// CONCETTO FORK: not private, for GlassesDisplayPreview's decoder.
+  static func makeFormatDescription(parameterSets: [Data]) -> CMFormatDescription? {
     let flattened = [UInt8](parameterSets.joined())
     let sizes = parameterSets.map(\.count)
     var formatDescription: CMFormatDescription?
