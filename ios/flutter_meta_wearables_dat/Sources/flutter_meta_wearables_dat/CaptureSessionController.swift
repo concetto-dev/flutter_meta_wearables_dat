@@ -46,6 +46,17 @@ import UIKit
 // - On Meta Ray-Ban Display a video's newest frame sits beside the card,
 //   every `previewEverySeconds` (GlassesDisplayPreview.swift), summed up in
 //   one `preview` event when the video ends.
+// - The viewfinder (2026-12-06; Zach, on the board: "photo/video screen
+//   opens with a live preview of the view finder select photo or video bam
+//   it works"). A start with `viewfinder` attaches one camera with the
+//   video's own stream and keeps it for the whole session: no standalone
+//   Photo, no waking stream, no second camera for a video. Its frames are
+//   the Display's view (the newest beside the card, as fast as the last one
+//   crosses, at most every `viewfinderEverySeconds`), a video's file while
+//   one records (`RecorderSlot`), and a still is `stream.capturePhoto`. So a
+//   photo or a video starts at once, and the glasses' Wi-Fi is joined once a
+//   session. The session is ready on its first frame. A stream that stops
+//   before then is started again, `revivalAttempts` times.
 //
 // Dart reaches it through these methods: `captureStart`, `captureStill`,
 // `captureShow`, `captureStop`, `captureVideoStart`, `captureVideoStop` and
@@ -87,6 +98,41 @@ private final class FirstFrameLatch: @unchecked Sendable {
     if opened { return false }
     opened = true
     return true
+  }
+}
+
+/// The viewfinder's video: the recorder its frames go to while one records,
+/// set on the main actor and read on the kit's callback thread.
+private final class RecorderSlot: @unchecked Sendable {
+  private let lock = NSLock()
+  private var recorder: GlassesVideoRecorder?
+  private var run = 0
+  private var latch = FirstFrameLatch()
+
+  func set(_ recorder: GlassesVideoRecorder?, run: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    self.recorder = recorder
+    self.run = run
+    latch = FirstFrameLatch()
+  }
+
+  /// Hands the frame to the recorder, if one records. Answers the video's
+  /// run for the first frame it got, nil otherwise.
+  func video(_ frame: VideoFrame) -> Int? {
+    lock.lock()
+    let (recorder, run, latch) = (self.recorder, self.run, self.latch)
+    lock.unlock()
+    guard let recorder else { return nil }
+    recorder.append(video: frame)
+    return latch.open() ? run : nil
+  }
+
+  func audio(_ frame: AudioFrame) {
+    lock.lock()
+    let recorder = self.recorder
+    lock.unlock()
+    recorder?.append(audio: frame)
   }
 }
 
@@ -226,6 +272,26 @@ final class CaptureSessionController {
   /// Cards crossing to the display now; a preview waits its turn.
   private var cardSends = 0
 
+  // The viewfinder: one stream for the whole session (the header's last
+  // point). `camera` is its camera.
+  private var viewfinderMode = false
+  /// True from the viewfinder's first frame.
+  private var viewfinderLive = false
+  private let recorderSlot = RecorderSlot()
+  private var viewfinderResolution: StreamingResolution = .high
+  private var viewfinderFrameRate: UInt = 24
+  private var viewfinderAudio = true
+  /// The shortest gap between two views on the Display; Dart may ask for
+  /// another (`viewfinderMs`).
+  private var viewfinderEverySeconds: Double = 0.5
+  /// How often a stream that stopped before its first frame was started again.
+  private var viewfinderRestarts = 0
+  /// How long a still from the stream may take to arrive.
+  private let viewfinderPhotoTimeoutSeconds: Double = 12
+  /// A video holds the camera: its own (`videoCamera`), or the viewfinder's
+  /// while one records.
+  private var videoHeld: Bool { videoCamera != nil || (viewfinderMode && recorder != nil) }
+
   /// What the video's preview did, sent as one `preview` event at its end.
   private struct PreviewTally {
     var ran = false
@@ -293,7 +359,16 @@ final class CaptureSessionController {
 
   /// Starts the session, or refreshes what it carries when it is already up.
   /// Answers once a still can be taken.
-  func start(display: Bool, inputs: Bool, previewFps: Int = 0) async throws -> [String: Any] {
+  func start(
+    display: Bool, inputs: Bool, previewFps: Int = 0, viewfinder: Bool = false,
+    resolution: StreamingResolution = .high, frameRate: UInt = 24, audio: Bool = true,
+    viewfinderMs: Int = 500
+  ) async throws -> [String: Any] {
+    if viewfinder {
+      return try await startViewfinder(
+        display: display, inputs: inputs, resolution: resolution, frameRate: frameRate,
+        audio: audio, everyMs: viewfinderMs)
+    }
     let fps = previewFps > 0
       ? (Self.previewFrameRates.first { $0 >= previewFps } ?? Self.previewFrameRates.last!)
       : 0
@@ -356,6 +431,79 @@ final class CaptureSessionController {
     return status()
   }
 
+  /// The viewfinder's start: one camera with the video's stream, kept for
+  /// the session. Answers on the stream's first frame. A running viewfinder
+  /// refreshes what the session carries and is left be.
+  private func startViewfinder(
+    display: Bool, inputs: Bool, resolution: StreamingResolution, frameRate: UInt, audio: Bool,
+    everyMs: Int
+  ) async throws -> [String: Any] {
+    viewfinderEverySeconds = min(5, max(0.1, Double(everyMs) / 1000))
+    if viewfinderMode, camera != nil, viewfinderLive {
+      wantsDisplay = display
+      wantsInputs = inputs
+      attachExtrasIfNeeded()
+      return status()
+    }
+    await stop(endingSession: false)
+    generation += 1
+    let gen = generation
+    wantsDisplay = display
+    wantsInputs = inputs
+    previewFps = 0
+    viewfinderMode = true
+    viewfinderResolution = resolution
+    viewfinderFrameRate = frameRate
+    viewfinderAudio = audio
+
+    await releasePreview()
+    let session: DeviceSession
+    do {
+      session = try await sessionProvider()
+    } catch {
+      throw CaptureFailure(code: "SESSION_FAILED", detail: String(describing: error))
+    }
+    guard gen == generation else {
+      throw CaptureFailure(code: "STOPPED", detail: "stopped while starting")
+    }
+    self.session = session
+
+    let config = StreamConfiguration(
+      videoCodec: .hvc1,
+      audioCodec: audio ? .pcm(sampleRate: .rate16000, numberOfChannels: 1) : nil,
+      resolution: resolution,
+      frameRate: frameRate)
+    let attached: Camera?
+    do {
+      attached = try session.addCamera(config: config)
+    } catch {
+      throw CaptureFailure(code: "CAMERA_FAILED", detail: String(describing: error))
+    }
+    guard let camera = attached else {
+      throw CaptureFailure(code: "CAMERA_FAILED", detail: "the camera would not attach")
+    }
+    self.camera = camera
+    // The view on Meta Ray-Ban Display; glasses without a display skip it.
+    let hasDisplay = session.device?.supportsDisplay() ?? true
+    let preview: GlassesDisplayPreview? = display && hasDisplay ? GlassesDisplayPreview() : nil
+    displayPreview = preview
+    previewTally = PreviewTally()
+    observeViewfinder(camera, preview: preview, gen: gen)
+    emit(["type": "state", "state": "starting"])
+    camera.stream.start()
+
+    let ready = await waitUntilReady()
+    guard gen == generation else {
+      throw CaptureFailure(code: "STOPPED", detail: "stopped while starting")
+    }
+    guard ready else {
+      await stop(endingSession: false)
+      throw CaptureFailure(code: "START_TIMEOUT", detail: "the camera did not come up")
+    }
+    if let preview { runViewfinderPreview(preview, gen: gen) }
+    return status()
+  }
+
   /// Puts everything down. The device session is the plugin's and stays up
   /// unless `endingSession`, which hands the glasses back to the wearer.
   func stop(endingSession: Bool) async {
@@ -363,6 +511,13 @@ final class CaptureSessionController {
     generation += 1
     let (display, inputs, camera, session) = (self.display, self.inputs, self.camera, self.session)
     let (videoCamera, recorder) = (self.videoCamera, self.recorder)
+    // No frame reaches a viewfinder's video from here; its file is finished
+    // below.
+    let wasViewfinder = viewfinderMode
+    recorderSlot.set(nil, run: 0)
+    viewfinderMode = false
+    viewfinderLive = false
+    viewfinderRestarts = 0
     self.display = nil
     self.inputs = nil
     self.camera = nil
@@ -411,6 +566,9 @@ final class CaptureSessionController {
     if inputs != nil, let session {
       try? session.removeInputs()
     }
+    // The viewfinder's stream is the session's whole camera; a photo
+    // camera's waking stream is already down.
+    if wasViewfinder { camera?.stream.stop() }
     camera?.stop()
     videoCamera?.stream.stop()
     videoCamera?.stop()
@@ -433,7 +591,7 @@ final class CaptureSessionController {
   }
 
   private func waitUntilReady() async -> Bool {
-    if photoStarted { return true }
+    if photoStarted || viewfinderLive { return true }
     let seconds = readyTimeoutSeconds
     return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
       let shot = OneShot(continuation)
@@ -447,7 +605,8 @@ final class CaptureSessionController {
 
   private func status() -> [String: Any] {
     [
-      "ready": photoStarted,
+      "ready": photoStarted || viewfinderLive,
+      "viewfinder": viewfinderMode,
       "display": display != nil,
       "inputs": inputs != nil,
       "video": recorder != nil,
@@ -555,9 +714,206 @@ final class CaptureSessionController {
     }
   }
 
+  // MARK: - The viewfinder
+
+  private func observeViewfinder(_ camera: Camera, preview: GlassesDisplayPreview?, gen: Int) {
+    // Each frame goes to a video's file first, when one records, then to the
+    // Display's view. Handed on before the callback returns: the frame is the
+    // SDK's.
+    let slot = recorderSlot
+    let firstFrame = FirstFrameLatch()
+    cameraTokens.append(
+      camera.stream.videoFramePublisher.listen { [weak self] frame in
+        let firstInVideo = slot.video(frame)
+        preview?.offer(frame)
+        if firstFrame.open() {
+          Task { @MainActor in self?.viewfinderFirstFrame(gen: gen) }
+        }
+        if let run = firstInVideo {
+          Task { @MainActor in self?.videoFirstFrame(gen: gen, run: run) }
+        }
+      })
+    cameraTokens.append(
+      camera.stream.audioFramePublisher.listen { frame in
+        slot.audio(frame)
+      })
+    cameraTokens.append(
+      camera.statePublisher.listen { [weak self] state in
+        Task { @MainActor in self?.cameraChanged(state, gen: gen) }
+      })
+    cameraTokens.append(
+      camera.stream.statePublisher.listen { [weak self] state in
+        Task { @MainActor in self?.viewfinderStreamChanged(state, gen: gen) }
+      })
+    cameraTokens.append(
+      camera.stream.photoDataPublisher.listen { [weak self] photo in
+        let bytes = photo.data
+        Task { @MainActor in self?.photoArrived(bytes, gen: gen) }
+      })
+    cameraTokens.append(
+      camera.stream.errorPublisher.listen { [weak self] error in
+        let detail = error.description
+        Task { @MainActor in
+          guard let self, gen == self.generation else { return }
+          self.emit(["type": "error", "where": "stream", "code": "STREAM_ERROR", "detail": detail])
+        }
+      })
+  }
+
+  /// The viewfinder's first frame: the session is ready, and what waits on
+  /// the device being there is attached.
+  private func viewfinderFirstFrame(gen: Int) {
+    guard gen == generation, viewfinderMode, !viewfinderLive else { return }
+    viewfinderLive = true
+    let waiters = readyWaiters
+    readyWaiters = []
+    for waiter in waiters { waiter.resolve(true) }
+    emit(["type": "state", "state": "ready"])
+    attachExtrasIfNeeded()
+  }
+
+  private func viewfinderStreamChanged(_ state: StreamState, gen: Int) {
+    guard gen == generation, viewfinderMode, let camera else { return }
+    emit(["type": "stream", "state": String(describing: state)])
+    switch state {
+    case .streaming:
+      attachExtrasIfNeeded()
+    case .stopped where !viewfinderLive:
+      // Stopped before its first frame (12-06 07:21:27, mid-start): started
+      // again while the start still waits, rather than at its 25 s timeout.
+      guard viewfinderRestarts < revivalAttempts else { return }
+      viewfinderRestarts += 1
+      emit(["type": "stream", "state": "restart", "n": viewfinderRestarts])
+      let delay = revivalDelaySeconds
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        guard let self, gen == self.generation, !self.viewfinderLive, self.camera === camera
+        else { return }
+        camera.stream.start()
+      }
+    case .stopped:
+      // Up, then down: the glasses ended it (folded, taken off, out of
+      // reach). A video under way is finished and named by the stop.
+      emit(["type": "state", "state": "camera_lost"])
+      Task { @MainActor [weak self] in
+        guard let self, gen == self.generation else { return }
+        await self.stop(endingSession: false)
+      }
+    default:
+      break
+    }
+  }
+
+  /// The viewfinder on Meta Ray-Ban Display: the newest frame beside the
+  /// card from the first frame to the end, sent again once the last one has
+  /// crossed, at most every `viewfinderEverySeconds`. Summed up in one
+  /// `preview` event when the session ends.
+  private func runViewfinderPreview(_ preview: GlassesDisplayPreview, gen: Int) {
+    previewTask?.cancel()
+    previewTally.ran = true
+    let every = viewfinderEverySeconds
+    previewTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        let began = CACurrentMediaTime()
+        guard let self, gen == self.generation, self.displayPreview === preview else { return }
+        await self.sendPreview(preview, gen: gen, run: self.videoRun)
+        let rest = max(0.05, every - (CACurrentMediaTime() - began))
+        try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000))
+      }
+    }
+  }
+
+  /// A still from the viewfinder's stream. The kit pauses the stream while
+  /// it crosses, so a video recording then holds its last frame meanwhile.
+  private func viewfinderStill() async throws -> Data {
+    guard let camera, viewfinderLive else {
+      throw CaptureFailure(code: "PHOTO_NOT_READY", detail: "the camera is not up")
+    }
+    guard pendingPhoto == nil else {
+      throw CaptureFailure(code: "PHOTO_BUSY", detail: "a photo is already crossing")
+    }
+    let gen = generation
+    let seconds = viewfinderPhotoTimeoutSeconds
+    let result: Result<Data, CaptureFailure> = await withCheckedContinuation {
+      (continuation: CheckedContinuation<Result<Data, CaptureFailure>, Never>) in
+      let shot = OneShot(continuation)
+      pendingPhoto = shot
+      guard camera.stream.capturePhoto(format: .jpeg) else {
+        shot.resolve(
+          .failure(CaptureFailure(code: "PHOTO_REFUSED", detail: "the stream would not take a photo")))
+        return
+      }
+      Task { @MainActor in
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        shot.resolve(
+          .failure(CaptureFailure(code: "PHOTO_TIMEOUT", detail: "nothing arrived in \(Int(seconds)) s")))
+      }
+    }
+    if gen == generation {
+      pendingPhoto = nil
+      reviveExtras(gen: gen)
+    }
+    return try result.get()
+  }
+
+  /// A video from the viewfinder's frames: no camera changes hands, so it is
+  /// live on the next frame (`videoFirstFrame`); the file itself starts at
+  /// the next sync frame (GlassesVideoRecorder).
+  private func startViewfinderVideo(path: String) async throws -> [String: Any] {
+    guard camera != nil, viewfinderLive else {
+      throw CaptureFailure(code: "NOT_STARTED", detail: "the viewfinder is not up")
+    }
+    guard recorder == nil else {
+      throw CaptureFailure(code: "VIDEO_BUSY", detail: "a video is already recording")
+    }
+    let gen = generation
+    videoRun += 1
+    let run = videoRun
+    videoAskedAt = CACurrentMediaTime()
+    // Already streaming: the wait is the first frame's alone.
+    videoStreamingAt = videoAskedAt
+    videoStartFailure = nil
+    videoLive = false
+    videoLostSent = false
+    let audio = viewfinderAudio
+    let recorder = GlassesVideoRecorder(url: URL(fileURLWithPath: path), withAudio: audio)
+    self.recorder = recorder
+    let size = viewfinderResolution.videoFrameSize
+    videoConfig = [
+      "resolution": String(describing: viewfinderResolution),
+      "frameRate": Int(viewfinderFrameRate),
+      "audio": audio,
+      "asked": "\(size.width)x\(size.height)",
+      "viewfinder": true,
+    ]
+    emit(["type": "video", "state": "starting"])
+    recorderSlot.set(recorder, run: run)
+    armFirstFrameDeadline(gen: gen, run: run)
+    let live = await waitForVideo(run: run)
+    guard gen == generation else {
+      throw CaptureFailure(code: "STOPPED", detail: "stopped while starting the video")
+    }
+    guard live else {
+      let failure =
+        videoStartFailure
+        ?? CaptureFailure(code: "NO_FRAMES", detail: "no frame came for the video")
+      videoStartFailure = nil
+      recorderSlot.set(nil, run: 0)
+      self.recorder = nil
+      recorder.discard()
+      throw failure
+    }
+    var answer = videoConfig
+    answer["recording"] = true
+    return answer
+  }
+
   // MARK: - Stills
 
   func still(resolution: PhotoResolution, quality: PhotoQuality) async throws -> Data {
+    // The viewfinder's still is the stream's own, at the size the glasses
+    // give it; a video recording does not stop it.
+    if viewfinderMode { return try await viewfinderStill() }
     if recorder != nil {
       throw CaptureFailure(code: "VIDEO_RECORDING", detail: "a video holds the camera")
     }
@@ -631,6 +987,8 @@ final class CaptureSessionController {
   func startVideo(path: String, resolution: StreamingResolution, frameRate: UInt, audio: Bool)
     async throws -> [String: Any]
   {
+    // The viewfinder records the stream it already has, as it is set up.
+    if viewfinderMode { return try await startViewfinderVideo(path: path) }
     guard let session else {
       throw CaptureFailure(code: "NOT_STARTED", detail: "the capture session is not up")
     }
@@ -720,6 +1078,17 @@ final class CaptureSessionController {
     }
     let gen = generation
     self.recorder = nil
+    // The viewfinder's stream goes on; only the file ends.
+    if viewfinderMode {
+      recorderSlot.set(nil, run: 0)
+      videoLive = false
+      guard keep else {
+        recorder.discard()
+        emit(["type": "video", "state": "dropped"])
+        return ["kept": false]
+      }
+      return try await finishVideo(recorder).get()
+    }
     await putVideoCameraDown()
     defer { restorePhotoCamera(gen: gen) }
     guard keep else {
@@ -886,7 +1255,7 @@ final class CaptureSessionController {
   /// The video's first frame: it is live, the start answers, and Dart is
   /// told how long it took (`first_frame`, ms since the start was asked for).
   private func videoFirstFrame(gen: Int, run: Int) {
-    guard gen == generation, run == videoRun, videoCamera != nil, recorder != nil, !videoLive
+    guard gen == generation, run == videoRun, videoHeld, recorder != nil, !videoLive
     else { return }
     videoLive = true
     let asked = videoAskedAt
@@ -905,7 +1274,7 @@ final class CaptureSessionController {
     let seconds = firstFrameTimeoutSeconds
     Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-      guard let self, gen == self.generation, run == self.videoRun, self.videoCamera != nil,
+      guard let self, gen == self.generation, run == self.videoRun, self.videoHeld,
         !self.videoLive
       else { return }
       let failure = CaptureFailure(
@@ -938,7 +1307,7 @@ final class CaptureSessionController {
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         // A stream that came up is held to the first frame's deadline
         // instead (`armFirstFrameDeadline`), which resolves this wait.
-        if let self, run == self.videoRun, self.videoCamera != nil,
+        if let self, run == self.videoRun, self.videoHeld,
           self.videoStreamingAt != nil
         {
           return
@@ -971,7 +1340,9 @@ final class CaptureSessionController {
   /// One preview. Skipped while a card crosses to the display (the phone's
   /// own, or the last preview): each send replaces the whole display.
   private func sendPreview(_ preview: GlassesDisplayPreview, gen: Int, run: Int) async {
-    guard cardSends == 0 else {
+    // Nor while a still crosses: a card sent over one fails and can take the
+    // display down with it (12-03, capture_card SEND_FAILED).
+    guard cardSends == 0, pendingPhoto == nil else {
       previewTally.busy += 1
       return
     }
@@ -1299,17 +1670,32 @@ final class CaptureSessionController {
 // MARK: - The method channel
 
 extension MetaWearablesDatPlugin {
-  /// `captureStart({display, inputs})`: answers the session's status once a
-  /// still can be taken.
+  /// `captureStart({display, inputs, previewFps, viewfinder, resolution,
+  /// frameRate, audio, viewfinderMs})`: answers the session's status once a
+  /// still can be taken. With `viewfinder`, one stream at `resolution` and
+  /// `frameRate` (with the microphone when `audio`) carries the whole session,
+  /// shown on the Display at most every `viewfinderMs`.
   func captureStart(call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any]
     let display = (args?["display"] as? Bool) ?? true
     let inputs = (args?["inputs"] as? Bool) ?? true
     let previewFps = (args?["previewFps"] as? Int) ?? 0
+    let viewfinder = (args?["viewfinder"] as? Bool) ?? false
+    let resolution: StreamingResolution
+    switch args?["resolution"] as? String {
+    case "low": resolution = .low
+    case "medium": resolution = .medium
+    default: resolution = .high
+    }
+    let asked = UInt(max(0, (args?["frameRate"] as? Int) ?? 24))
+    let frameRate = CaptureSessionController.videoFrameRates.contains(asked) ? asked : 24
+    let audio = (args?["audio"] as? Bool) ?? true
+    let viewfinderMs = (args?["viewfinderMs"] as? Int) ?? 500
     Task { @MainActor in
       do {
         let status = try await self.captureController().start(
-          display: display, inputs: inputs, previewFps: previewFps)
+          display: display, inputs: inputs, previewFps: previewFps, viewfinder: viewfinder,
+          resolution: resolution, frameRate: frameRate, audio: audio, viewfinderMs: viewfinderMs)
         result(status)
       } catch let failure as CaptureFailure {
         result(FlutterError(code: failure.code, message: failure.detail, details: nil))

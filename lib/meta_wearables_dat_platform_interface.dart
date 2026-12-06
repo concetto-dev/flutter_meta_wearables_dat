@@ -188,6 +188,11 @@ abstract class MetaWearablesDatPlatform extends PlatformInterface {
     required bool display,
     required bool inputs,
     int previewFps = 0,
+    bool viewfinder = false,
+    String resolution = 'high',
+    int frameRate = 24,
+    bool audio = true,
+    int viewfinderMs = 500,
   }) {
     throw UnimplementedError('captureStart() has not been implemented.');
   }

@@ -777,15 +777,35 @@ class MetaWearablesDat {
   /// video's frames while one records. Frames stop while the app is in the
   /// background. A start with a new rate on a running session restarts its
   /// camera; 0 takes the view down.
+  ///
+  /// With [viewfinder] (2026-12-06), one stream at [resolution] (`low`,
+  /// `medium`, `high`) and [frameRate] (2, 7, 15, 24, 30), with the glasses'
+  /// microphone when [audio], carries the whole session: its newest frame
+  /// sits beside the card on Meta Ray-Ban Display, at most every
+  /// [viewfinderMs]; [captureStill] is a still from that stream (at the size
+  /// the glasses give, whatever its arguments), even while a video records;
+  /// and [captureVideoStart] records that stream at once, with no camera
+  /// change. The status says `viewfinder: true`; a binary without it answers
+  /// none and starts the photo camera instead.
   static Future<Map<String, Object?>> captureStart({
     bool display = true,
     bool inputs = true,
     int previewFps = 0,
+    bool viewfinder = false,
+    String resolution = 'high',
+    int frameRate = 24,
+    bool audio = true,
+    int viewfinderMs = 500,
   }) {
     return MetaWearablesDatPlatform.instance.captureStart(
       display: display,
       inputs: inputs,
       previewFps: previewFps,
+      viewfinder: viewfinder,
+      resolution: resolution,
+      frameRate: frameRate,
+      audio: audio,
+      viewfinderMs: viewfinderMs,
     );
   }
 

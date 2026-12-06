@@ -54,6 +54,26 @@ void main() {
     expect(status['preview'], 7);
   });
 
+  test('captureStart asks for the viewfinder with its stream and pace',
+      () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <Object?, Object?>{'ready': true, 'viewfinder': true};
+    });
+    final status = await MetaWearablesDat.captureStart(
+        viewfinder: true, frameRate: 30, audio: false, viewfinderMs: 300);
+    expect(calls.single.arguments, {
+      'display': true,
+      'inputs': true,
+      'viewfinder': true,
+      'resolution': 'high',
+      'frameRate': 30,
+      'audio': false,
+      'viewfinderMs': 300,
+    });
+    expect(status['viewfinder'], true);
+  });
+
   test('captureStill answers the bytes and defaults to 720p at high quality',
       () async {
     messenger.setMockMethodCallHandler(channel, (call) async {

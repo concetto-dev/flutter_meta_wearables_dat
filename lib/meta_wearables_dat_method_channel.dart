@@ -429,6 +429,11 @@ class MethodChannelMetaWearablesDat extends MetaWearablesDatPlatform {
     required bool display,
     required bool inputs,
     int previewFps = 0,
+    bool viewfinder = false,
+    String resolution = 'high',
+    int frameRate = 24,
+    bool audio = true,
+    int viewfinderMs = 500,
   }) async {
     final status = await methodChannel.invokeMapMethod<String, Object?>(
       'captureStart',
@@ -436,6 +441,13 @@ class MethodChannelMetaWearablesDat extends MetaWearablesDatPlatform {
         'display': display,
         'inputs': inputs,
         if (previewFps > 0) 'previewFps': previewFps,
+        if (viewfinder) ...{
+          'viewfinder': true,
+          'resolution': resolution,
+          'frameRate': frameRate,
+          'audio': audio,
+          'viewfinderMs': viewfinderMs,
+        },
       },
     );
     return status ?? const {};
