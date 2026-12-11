@@ -1100,12 +1100,19 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
 
   /// Observes the DeviceSession's state and error streams so we can react to
   /// terminal failures and forward errors to Dart.
+  ///
+  /// Each state and error also goes out on the capture events as
+  /// `{type: session, state}` or `{type: session, error, detail}`. A walk the
+  /// glasses dropped could not say whether the session itself paused, stopped
+  /// or failed (thermal, battery, the DAT app on the glasses), because the
+  /// camera's own events only show the camera going.
   @MainActor
   private func observeDeviceSession(_ session: DeviceSession) {
     deviceSessionStateTask?.cancel()
     deviceSessionStateTask = Task { [weak self] in
       for await state in session.stateStream() {
         guard let self else { return }
+        self.captureEvents.send(["type": "session", "state": Self.sessionStateCode(state)])
         if state == .stopped {
           // DeviceSession stopped externally — tear down associated stream
           // and drop our reference. A fresh session is created on demand.
@@ -1125,6 +1132,8 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
       for await error in session.errorStream() {
         self?.lastDeviceSessionError = error
         self?.streamErrorHandler.send(deviceSessionError: error)
+        let (code, message) = StreamErrorStreamHandler.map(deviceSessionError: error)
+        self?.captureEvents.send(["type": "session", "error": code, "detail": message])
       }
     }
   }
@@ -2466,6 +2475,13 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
             "isActive": isActive,
             "isStreamingDevice": isStreamingDevice,
             "firmwareInfo": NSNull(),
+            // The pair's health, read when a walk drops: worn, folded,
+            // battery, heat.
+            "batteryLevel": device.batteryLevel.map { $0 as Any } ?? NSNull(),
+            "chargingState": Self.chargingStateCode(device.chargingState),
+            "donState": Self.donStateCode(device.donState),
+            "hingeState": Self.hingeStateCode(device.hingeState),
+            "thermalLevel": Self.thermalLevelCode(device.thermalLevel),
           ])
         } else {
           // Metadata unavailable — emit a complete fallback so the device
@@ -2507,6 +2523,55 @@ public class MetaWearablesDatPlugin: NSObject, FlutterPlugin {
       case .disconnected: return "disconnected"
       case .connecting:   return "connecting"
       case .connected:    return "connected"
+    }
+  }
+
+  /// The device session's state, as a `session` capture event names it.
+  private static func sessionStateCode(_ state: DeviceSessionState) -> String {
+    switch state {
+      case .idle:     return "idle"
+      case .starting: return "starting"
+      case .started:  return "started"
+      case .paused:   return "paused"
+      case .stopping: return "stopping"
+      case .stopped:  return "stopped"
+    }
+  }
+
+  private static func chargingStateCode(_ state: MWDATCore.ChargingState) -> String {
+    switch state {
+      case .unknown:     return "unknown"
+      case .charging:    return "charging"
+      case .notCharging: return "notCharging"
+    }
+  }
+
+  private static func donStateCode(_ state: MWDATCore.DonState) -> String {
+    switch state {
+      case .unknown: return "unknown"
+      case .doffed:  return "doffed"
+      case .donned:  return "donned"
+    }
+  }
+
+  private static func hingeStateCode(_ state: MWDATCore.HingeState) -> String {
+    switch state {
+      case .unknown: return "unknown"
+      case .closed:  return "closed"
+      case .open:    return "open"
+    }
+  }
+
+  private static func thermalLevelCode(_ level: MWDATCore.ThermalLevel) -> String {
+    switch level {
+      case .unknown:   return "unknown"
+      case .none:      return "none"
+      case .light:     return "light"
+      case .moderate:  return "moderate"
+      case .severe:    return "severe"
+      case .critical:  return "critical"
+      case .emergency: return "emergency"
+      case .shutdown:  return "shutdown"
     }
   }
 

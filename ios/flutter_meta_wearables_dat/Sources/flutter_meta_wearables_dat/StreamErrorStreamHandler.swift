@@ -205,7 +205,9 @@ class StreamErrorStreamHandler: NSObject, FlutterStreamHandler {
     return ["code": code, "message": message]
   }
 
-  private static func map(deviceSessionError error: DeviceSessionError) -> (String, String) {
+  /// Also the code a `session` capture event carries (the plugin's
+  /// `observeDeviceSession`).
+  static func map(deviceSessionError error: DeviceSessionError) -> (String, String) {
     switch error {
     case .noEligibleDevice:
       return ("noEligibleDevice", "No eligible device is available to start the session.")

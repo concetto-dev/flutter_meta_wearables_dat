@@ -119,6 +119,38 @@ void main() {
       expect(device.isActive, false);
       expect(device.isStreamingDevice, false);
       expect(device.firmwareInfo, isNull);
+      expect(device.batteryLevel, isNull);
+      expect(device.donState, isNull);
+      expect(device.hingeState, isNull);
+      expect(device.thermalLevel, isNull);
+      expect(device.chargingState, isNull);
+    });
+
+    test("reads the pair's health when iOS sends it", () {
+      final device = WearableDevice.fromMap(const <String, dynamic>{
+        'id': 'dev-5',
+        'linkState': 'connected',
+        'batteryLevel': 41,
+        'chargingState': 'notCharging',
+        'donState': 'doffed',
+        'hingeState': 'closed',
+        'thermalLevel': 'severe',
+      });
+      expect(device.batteryLevel, 41);
+      expect(device.chargingState, 'notCharging');
+      expect(device.donState, 'doffed');
+      expect(device.hingeState, 'closed');
+      expect(device.thermalLevel, 'severe');
+      final cooler = WearableDevice.fromMap(const <String, dynamic>{
+        'id': 'dev-5',
+        'linkState': 'connected',
+        'batteryLevel': 41,
+        'chargingState': 'notCharging',
+        'donState': 'doffed',
+        'hingeState': 'closed',
+        'thermalLevel': 'light',
+      });
+      expect(device == cooler, isFalse, reason: 'health is part of the value');
     });
 
     test('tolerates explicit null fields', () {

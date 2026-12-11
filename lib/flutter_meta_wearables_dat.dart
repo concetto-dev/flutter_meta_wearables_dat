@@ -410,6 +410,11 @@ class WearableDevice {
     required this.isActive,
     required this.isStreamingDevice,
     this.firmwareInfo,
+    this.batteryLevel,
+    this.chargingState,
+    this.donState,
+    this.hingeState,
+    this.thermalLevel,
   });
 
   /// Builds a [WearableDevice] from a platform-channel map.
@@ -440,6 +445,11 @@ class WearableDevice {
       isActive: (map['isActive'] as bool?) ?? false,
       isStreamingDevice: (map['isStreamingDevice'] as bool?) ?? false,
       firmwareInfo: map['firmwareInfo'] as String?,
+      batteryLevel: (map['batteryLevel'] as num?)?.toInt(),
+      chargingState: map['chargingState'] as String?,
+      donState: map['donState'] as String?,
+      hingeState: map['hingeState'] as String?,
+      thermalLevel: map['thermalLevel'] as String?,
     );
   }
 
@@ -476,6 +486,26 @@ class WearableDevice {
   /// Firmware version string. Currently Android-only; `null` on iOS.
   final String? firmwareInfo;
 
+  // The pair's health, as the kit last reported it. iOS only for now; `null`
+  // where the platform does not say, and when the device's details are not
+  // known yet.
+
+  /// Battery, 0 to 100.
+  final int? batteryLevel;
+
+  /// `charging`, `notCharging` or `unknown`.
+  final String? chargingState;
+
+  /// Whether the glasses are worn: `donned`, `doffed` or `unknown`.
+  final String? donState;
+
+  /// Whether the arms are folded: `open`, `closed` or `unknown`.
+  final String? hingeState;
+
+  /// `none`, `light`, `moderate`, `severe`, `critical`, `emergency`,
+  /// `shutdown` or `unknown`.
+  final String? thermalLevel;
+
   @override
   String toString() =>
       'WearableDevice(id: $id, name: $name, type: ${type.code}, '
@@ -494,7 +524,12 @@ class WearableDevice {
           other.supportsDisplay == supportsDisplay &&
           other.isActive == isActive &&
           other.isStreamingDevice == isStreamingDevice &&
-          other.firmwareInfo == firmwareInfo;
+          other.firmwareInfo == firmwareInfo &&
+          other.batteryLevel == batteryLevel &&
+          other.chargingState == chargingState &&
+          other.donState == donState &&
+          other.hingeState == hingeState &&
+          other.thermalLevel == thermalLevel;
 
   @override
   int get hashCode => Object.hash(
@@ -507,6 +542,11 @@ class WearableDevice {
     isActive,
     isStreamingDevice,
     firmwareInfo,
+    batteryLevel,
+    chargingState,
+    donState,
+    hingeState,
+    thermalLevel,
   );
 }
 
